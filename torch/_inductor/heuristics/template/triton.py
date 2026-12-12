@@ -3681,6 +3681,8 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
                 template_kwargs, element_size=element_size
             ):
                 continue
+            if not self._epilogue_tma_box_ok(template_kwargs):
+                continue
             # Some Triton versions requires num_warps >= 4 for WS
             # to avoid compilation issues. Triton disables WS if num_warps < 4
             # or num_stages < 2. Similar issues have been seen with num_stages=1
@@ -3710,6 +3712,20 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
             if two_ctas:
                 out["ctas_per_cga"] = (2, 1, 1)
             yield out
+
+    @staticmethod
+    def _epilogue_tma_box_ok(template_kwargs: dict[str, Any]) -> bool:
+        """TMA epilogue stores and loads use boxes BLOCK_N // EPILOGUE_SUBTILE
+        wide, and a TMA box needs at least 16 bytes in its last dimension. Fused
+        epilogue buffers can be narrower than the GEMM output (e.g. an fp8 cast),
+        so require 16 columns, which covers 1-byte dtypes."""
+        if not (
+            template_kwargs.get("tma_store")
+            or template_kwargs.get("tma_load_for_template_epilogue")
+        ):
+            return True
+        subtile = template_kwargs.get("EPILOGUE_SUBTILE", 1)
+        return template_kwargs["BLOCK_N"] // subtile >= 16
 
     @staticmethod
     def _autows_constraints_ok(
