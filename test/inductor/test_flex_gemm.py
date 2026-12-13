@@ -9730,6 +9730,58 @@ class TestFlexGemmScaledGroupedMmDevice(FlexGemmTestCase):
         actual = compiled(a, b, scale_a, scale_b, offs)
         self.assertScaledGroupedMmMatches(actual, a_dq, b_dq, offs, F.relu)
 
+    def test_scaled_grouped_mm_interleaved_swiglu(self, device):
+        # MoE up-projection with gate/up weight columns interleaved: the epilogue
+        # contracts lane pairs, so the output has N // 2 columns.
+        a, b, scale_a, scale_b, offs, a_dq, b_dq = self.makeScaledGroupedMm(
+            (200, 0, 130, 182), device
+        )
+
+        def swiglu(acc):
+            lanes = acc.float().view(acc.shape[0], -1, 2)
+            return (F.silu(lanes[..., 0]) * lanes[..., 1]).to(acc.dtype)
+
+        actual, (code,) = run_and_get_code(
+            torch.compile(self.scaledGroupedMm(swiglu), fullgraph=True),
+            a,
+            b,
+            scale_a,
+            scale_b,
+            offs,
+        )
+        self.assertIn("OutputContraction(group=2", code)
+        self.assertEqual(actual.shape, (a.shape[0], self.N // 2))
+        valid = offs[-1].item()
+        starts = [0, *offs.tolist()]
+        acc = a_dq.new_zeros(a_dq.shape[0], self.N)
+        for group, (start, end) in enumerate(itertools.pairwise(starts)):
+            acc[start:end] = a_dq[start:end] @ b_dq[group]
+        self.assertTrue(actual[:valid].isfinite().all())
+        self.assertMatchesLowPrecisionEager(
+            actual[:valid],
+            swiglu(acc.bfloat16())[:valid],
+            swiglu(acc)[:valid],
+            self.K,
+        )
+
+    def test_scaled_grouped_mm_rejects_chunked_swiglu(self, device):
+        # Block-scaled GEMMs cannot store chunked (gate | up halves) contractions yet.
+        a, b, scale_a, scale_b, offs, _, _ = self.makeScaledGroupedMm(
+            (200, 0, 130, 182), device
+        )
+
+        def swiglu(acc):
+            gate, up = acc.float().chunk(2, dim=-1)
+            return (F.silu(gate) * up).to(acc.dtype)
+
+        with self.assertRaisesRegex(
+            InductorError,
+            "block-scaled GEMMs do not yet support chunked output contractions",
+        ):
+            torch.compile(self.scaledGroupedMm(swiglu), fullgraph=True)(
+                a, b, scale_a, scale_b, offs
+            )
+
     def test_scaled_grouped_mm_zero_tokens(self, device):
         # An expert-parallel rank can receive no tokens: M=0 with an empty
         # A scale must still compile and produce an empty output.

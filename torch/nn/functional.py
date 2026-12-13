@@ -8263,6 +8263,42 @@ def flex_scaled_grouped_mm(
     Returns:
         Tensor | tuple[Tensor, ...]: Output tensor (or tuple of tensors)
         returned by ``epilogue_fn``.
+
+    Example::
+
+        >>> # xdoctest: +SKIP("requires NVIDIA SM100/SM110 and CuTeDSL")
+        >>> # MoE experts: x holds tokens sorted by expert; offs[e] is the end row
+        >>> # of expert e. x_scale and w_scale are MXFP8 e8m0 scales in the
+        >>> # per-group SWIZZLE_32_4_4 layout of scaled_grouped_mm.
+        >>> MX = torch.nn.functional.ScalingType.BlockWise1x32
+        >>> SWZ = torch.nn.functional.SwizzleType.SWIZZLE_32_4_4
+        >>> def experts(x, w, x_scale, w_scale, offs, epilogue_fn):
+        ...     return torch.nn.functional.flex_scaled_grouped_mm(
+        ...         x, w, x_scale, MX, w_scale, MX, SWZ, SWZ,
+        ...         offs=offs, epilogue_fn=epilogue_fn,
+        ...     )
+        >>> experts = torch.compile(experts, fullgraph=True)
+        >>> # Column bias and activation.
+        >>> y = experts(x, w, x_scale, w_scale, offs,
+        ...             lambda acc: torch.nn.functional.gelu(acc + bias))
+        >>> # Per-token router weights (MoE combine).
+        >>> y = experts(x, w, x_scale, w_scale, offs,
+        ...             lambda acc: (acc.float() * router_w[:, None]).bfloat16())
+        >>> # SwiGLU with gate/up weight columns interleaved (gate0, up0, ...);
+        >>> # the output has N // 2 columns.
+        >>> def swiglu(acc):
+        ...     lanes = acc.float().view(acc.shape[0], -1, 2)
+        ...     gate, up = lanes[..., 0], lanes[..., 1]
+        ...     return (torch.nn.functional.silu(gate) * up).to(acc.dtype)
+        >>> h = experts(x, w13, x_scale, w13_scale, offs, swiglu)
+        >>> # Several outputs: the activation and the pre-activation for backward.
+        >>> act, pre = experts(x, w, x_scale, w_scale, offs,
+        ...                    lambda acc: (torch.nn.functional.silu(acc), acc))
+        >>> # Output plus per-32-column absmax partials, e.g. for MXFP8 scales.
+        >>> def gelu_and_block_amax(acc):
+        ...     y = torch.nn.functional.gelu(acc + bias)
+        ...     return y, y.float().view(y.shape[0], -1, 32).abs().amax(-1)
+        >>> y, block_amax = experts(x, w, x_scale, w_scale, offs, gelu_and_block_amax)
     """
     return _call_flex_gemm(
         scaled_grouped_mm,
