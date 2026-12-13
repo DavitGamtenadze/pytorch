@@ -7877,8 +7877,9 @@ class FlexGemmKernelOptions(_TypedDict, total=False):
         in future releases.
 
     Pass a plain ``dict`` matching this schema as ``kernel_options`` to
-    :func:`flex_mm`, :func:`flex_bmm`, :func:`flex_scaled_mm`, or
-    :func:`flex_grouped_mm` (all keys are optional). Use this class as a type
+    :func:`flex_mm`, :func:`flex_bmm`, :func:`flex_scaled_mm`,
+    :func:`flex_grouped_mm`, or :func:`flex_scaled_grouped_mm` (all keys are
+    optional). Use this class as a type
     annotation rather than constructing ``FlexGemmKernelOptions(...)`` inside
     a :func:`torch.compile` region.
     """
@@ -7892,7 +7893,7 @@ class FlexGemmKernelOptions(_TypedDict, total=False):
     (:math:`SM \ge 90`) NVIDIA CUDA
     devices and ``"TRITON"`` otherwise for :func:`flex_mm`, :func:`flex_bmm`,
     and :func:`flex_grouped_mm`, and always to ``"QUACK"`` for
-    :func:`flex_scaled_mm`.
+    :func:`flex_scaled_mm` and :func:`flex_scaled_grouped_mm`.
 
     If ``"QUACK"`` is selected (by default or explicitly) and CuTeDSL
     (``nvidia-cutlass-dsl`` and ``apache-tvm-ffi``) is not installed,
@@ -8038,8 +8039,8 @@ def flex_bmm(
     With the ``"QUACK"`` backend, ``flex_bmm`` supports pointwise epilogues on
     the GEMM accumulator; captured tensor reads, auxiliary outputs, and fused
     reductions are currently supported only on :func:`flex_mm`,
-    :func:`flex_scaled_mm`, and :func:`flex_grouped_mm`. See :func:`flex_mm`
-    for autograd behavior.
+    :func:`flex_scaled_mm`, :func:`flex_grouped_mm`, and
+    :func:`flex_scaled_grouped_mm`. See :func:`flex_mm` for autograd behavior.
 
     Args:
         mat_a (Tensor): Left 3-D tensor of shape ``[B, M, K]``.
@@ -8184,4 +8185,96 @@ def flex_grouped_mm(
         epilogue_fn,
         kernel_options,
         gemm_kwargs={"offs": offs},
+    )
+
+
+def flex_scaled_grouped_mm(
+    mat_a: Tensor,
+    mat_b: Tensor,
+    scale_a: Tensor | list[Tensor],
+    scale_recipe_a: ScalingType | list[ScalingType],
+    scale_b: Tensor | list[Tensor],
+    scale_recipe_b: ScalingType | list[ScalingType],
+    swizzle_a: SwizzleType | list[SwizzleType] | None = None,
+    swizzle_b: SwizzleType | list[SwizzleType] | None = None,
+    *,
+    offs: Tensor,
+    output_dtype: torch.dtype = torch.bfloat16,
+    epilogue_fn: Callable[[Tensor], _T_flex_gemm],
+    kernel_options: FlexGemmKernelOptions | None = None,
+) -> _T_flex_gemm:
+    r"""Scaled grouped matrix multiply with a custom fusible epilogue.
+
+    .. warning::
+        This function is currently in beta and its API may change in future
+        releases.
+
+    Computes ``epilogue_fn(scaled_grouped_mm(mat_a, mat_b, ..., offs=offs))``
+    and fuses ``epilogue_fn`` into the scaled grouped GEMM epilogue under
+    :func:`torch.compile`. In eager mode, this runs the unfused dense reference
+    via :func:`scaled_grouped_mm`.
+
+    The first eight arguments match :func:`scaled_grouped_mm`; ``offs`` and
+    ``output_dtype`` are keyword-only, and ``bias`` is omitted (express bias
+    addition inside ``epilogue_fn`` instead). Currently supported is MXFP8
+    (``ScalingType.BlockWise1x32`` with ``SwizzleType.SWIZZLE_32_4_4`` on both
+    operands) with variable-length M: 2-D k-major ``float8_e4m3fn`` ``mat_a``
+    of shape ``[total_M, K]`` and 3-D ``mat_b`` of shape ``[num_groups, K, N]``,
+    producing ``bfloat16`` output of shape ``[total_M, N]``. Scales use the
+    per-group blocked layout of :func:`scaled_grouped_mm`: ``scale_a``
+    concatenates each group's blocked scales (rows padded to 128) in offset
+    order, and ``scale_b`` has shape
+    ``[num_groups, round_up(N, 128) * round_up(K // 32, 4)]``. Epilogue
+    captures, auxiliary outputs, and fused reductions follow
+    :func:`flex_grouped_mm`'s variable-length-M rules. Execution requires
+    ``backend="QUACK"`` (which ``"AUTO"`` selects by default); compiled
+    execution requires a non-Windows SM100--SM11x NVIDIA GPU with CuTeDSL
+    installed.
+
+    See :func:`flex_mm` for ``epilogue_fn`` capture/multi-output rules and
+    autograd behavior.
+
+    Args:
+        mat_a (Tensor): Quantized 2-D operand of shape ``[total_M, K]``.
+        mat_b (Tensor): Quantized 3-D operand of shape ``[num_groups, K, N]``.
+        scale_a (Tensor | list[Tensor]): Decoding scale tensor(s) for ``mat_a``.
+        scale_recipe_a (ScalingType | list[ScalingType]): Scaling recipe for
+            ``mat_a``.
+        scale_b (Tensor | list[Tensor]): Decoding scale tensor(s) for ``mat_b``.
+        scale_recipe_b (ScalingType | list[ScalingType]): Scaling recipe for
+            ``mat_b``.
+        swizzle_a (SwizzleType | list[SwizzleType], optional): Scale swizzle
+            pattern for ``scale_a`` (required for all currently supported
+            recipes; default ``None`` preserves :func:`scaled_grouped_mm`
+            parity).
+        swizzle_b (SwizzleType | list[SwizzleType], optional): Scale swizzle
+            pattern for ``scale_b`` (required for all currently supported
+            recipes; default ``None`` preserves :func:`scaled_grouped_mm`
+            parity).
+        offs (Tensor): 1-D ``int32`` cumulative group end-offset tensor along M.
+        output_dtype (torch.dtype, optional): Output dtype of the scaled grouped
+            GEMM passed to ``epilogue_fn``. Default: ``torch.bfloat16``.
+        epilogue_fn (Callable[[Tensor], Tensor | tuple[Tensor, ...]]): Pure
+            PyTorch function applied to the scaled grouped GEMM output tensor.
+        kernel_options (FlexGemmKernelOptions, optional): Backend and kernel
+            configuration options. Defaults to ``{"backend": "AUTO"}``
+            (resolving to ``"QUACK"``).
+
+    Returns:
+        Tensor | tuple[Tensor, ...]: Output tensor (or tuple of tensors)
+        returned by ``epilogue_fn``.
+    """
+    return _call_flex_gemm(
+        scaled_grouped_mm,
+        (mat_a, mat_b, scale_a, scale_b),
+        epilogue_fn,
+        kernel_options,
+        gemm_kwargs={
+            "scale_recipe_a": scale_recipe_a,
+            "scale_recipe_b": scale_recipe_b,
+            "swizzle_a": swizzle_a,
+            "swizzle_b": swizzle_b,
+            "offs": offs,
+            "output_dtype": output_dtype,
+        },
     )
